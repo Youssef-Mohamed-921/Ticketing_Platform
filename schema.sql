@@ -1,4 +1,8 @@
 PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -8000;
 
 -- 1. Events Table
 CREATE TABLE IF NOT EXISTS Events (
@@ -19,7 +23,7 @@ CREATE TABLE IF NOT EXISTS Events (
     vip_capacity INTEGER NOT NULL DEFAULT 0
         CHECK (
             vip_capacity >= 0
-            AND vip_capacity * 10 <= capacity   -- vip_capacity <= 10% of capacity
+            AND vip_capacity <= capacity   -- Upper bound enforced dynamically via app_settings.vip_capacity_pct
         ),
 
     general_price_cents INTEGER NOT NULL
@@ -63,17 +67,13 @@ CREATE TABLE IF NOT EXISTS Tickets (
         CHECK (base_price_cents >= 0),
 
     discount_percent INTEGER NOT NULL DEFAULT 0
-        CHECK (discount_percent BETWEEN 0 AND 20),
+        CHECK (discount_percent BETWEEN 0 AND 80),
 
     is_early_bird INTEGER NOT NULL DEFAULT 0
         CHECK (is_early_bird IN (0, 1)),
 
     final_price_cents INTEGER NOT NULL
-        CHECK (
-            final_price_cents =
-            base_price_cents -
-            (base_price_cents * discount_percent / 100)
-        ),
+        CHECK (final_price_cents >= 0),
 
     purchased_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
@@ -81,13 +81,13 @@ CREATE TABLE IF NOT EXISTS Tickets (
 
     cancelled_at TEXT,
 
-    -- ضمان تطابق حالة الخصم مع العلم is_early_bird
+    -- Enforce discount_percent matches is_early_bird flag
     CHECK (
-        (is_early_bird = 1 AND discount_percent = 20)
+        (is_early_bird = 1 AND discount_percent > 0)
         OR (is_early_bird = 0 AND discount_percent = 0)
     ),
 
-    -- ضمان منطقية التوقيتات مع حالة التذكرة
+    -- Enforce timestamp consistency with ticket status
     CHECK (
         (status = 'VALID' AND checked_in_at IS NULL AND cancelled_at IS NULL)
         OR (status = 'USED' AND checked_in_at IS NOT NULL AND cancelled_at IS NULL)
@@ -103,7 +103,17 @@ CREATE TABLE IF NOT EXISTS Tickets (
         ON DELETE RESTRICT
 );
 
+-- 4. Application Settings Table (idempotent)
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Performance indexes
+CREATE INDEX IF NOT EXISTS idx_events_start_at
+ON Events(start_at);
+
 CREATE INDEX IF NOT EXISTS idx_tickets_event
 ON Tickets(event_id);
 
@@ -113,6 +123,20 @@ ON Tickets(attendee_id);
 CREATE INDEX IF NOT EXISTS idx_tickets_status
 ON Tickets(status);
 
--- فهرس مركب لتسريع حساب التذاكر النشطة لكل فئة في الفعالية (مفيد جداً لمنع Overbooking)
+CREATE INDEX IF NOT EXISTS idx_tickets_event_status
+ON Tickets(event_id, status);
+
 CREATE INDEX IF NOT EXISTS idx_tickets_event_type_status
 ON Tickets(event_id, ticket_type, status);
+
+CREATE INDEX IF NOT EXISTS idx_tickets_event_attendee_status
+ON Tickets(event_id, attendee_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_tickets_code_upper
+ON Tickets(UPPER(ticket_code));
+
+CREATE INDEX IF NOT EXISTS idx_tickets_purchased_at
+ON Tickets(purchased_at);
+
+CREATE INDEX IF NOT EXISTS idx_tickets_checked_in_at
+ON Tickets(checked_in_at);
